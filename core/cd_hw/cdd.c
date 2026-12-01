@@ -1458,82 +1458,78 @@ void cdd_read_audio(unsigned int samples)
 #if defined(USE_LIBCHDR)
     if (cdd.chd.file)
     {
-#ifndef LSB_FIRST
-      int16 *ptr = (int16 *) (cdd.chd.hunk + (cdd.chd.hunkofs % cdd.chd.hunkbytes));
-#else
-      uint8 *ptr = cdd.chd.hunk + (cdd.chd.hunkofs % cdd.chd.hunkbytes);
-#endif
+      unsigned int position = 0;
+      int muted = 0;
 
-      /* process 16-bit (big-endian) stereo samples */
-      for (i=0; i<samples; i++)
+      while (position < samples && !muted)
       {
-        /* CHD hunk index */
-        int hunknum = cdd.chd.hunkofs / cdd.chd.hunkbytes;
+        /* CHD hunks are validated to contain a whole number of sectors. */
+        const int offset = cdd.chd.hunkofs;
+        const int in_sector = offset % CD_FRAME_SIZE;
+        if (offset < 0 || in_sector > CD_MAX_SECTOR_DATA - 4 || (in_sector & 3))
+          break;
+        const int hunkbytes = cdd.chd.hunkbytes;
+        const int hunknum = offset / hunkbytes;
+        const unsigned int sector_samples = (CD_MAX_SECTOR_DATA - in_sector) / 4;
+        const unsigned int count = samples - position;
+        const unsigned int stop = position + (count < sector_samples ? count : sector_samples);
+        const unsigned int start = position;
 
-        /* update CHD hunk cache if necessary */
         if (hunknum != cdd.chd.hunknum)
         {
           chd_read(cdd.chd.file, hunknum, cdd.chd.hunk);
           cdd.chd.hunknum = hunknum;
         }
 
-        /* CD-DA fader multiplier (cf. LC7883 datasheet) */
-        /* (MIN) 0,1,2,3,4,8,12,16,20...,1020,1024 (MAX) */
-        mul = (curVol & 0x7fc) ? (curVol & 0x7fc) : (curVol & 0x03);
-
-        /* left & right channels */
+        const uint8 *bytes = cdd.chd.hunk + (offset - hunknum * hunkbytes);
 #ifndef LSB_FIRST
-        l = ((ptr[0] * mul) / 1024);
-        r = ((ptr[1] * mul) / 1024);
-        ptr+=2;
+        const int16 *ptr = (const int16 *)bytes;
 #else
-        l = (((int16)((ptr[1] + ptr[0]*256)) * mul) / 1024);
-        r = (((int16)((ptr[3] + ptr[2]*256)) * mul) / 1024);
-        ptr+=4;
+        const uint8 *ptr = bytes;
 #endif
 
-        /* CD-DA output mixing volume (0-100%) */
-        l = (l * config.cdda_volume) / 100;
-        r = (r * config.cdda_volume) / 100;
-
-        /* update blip buffer */
-        blip_add_delta_fast(snd.blips[2], i, l-prev_l, r-prev_r);
-        prev_l = l;
-        prev_r = r;
-
-        /* update CHD file offset */
-        cdd.chd.hunkofs += 4;
-
-        /* detect end of sector data (2352 bytes) */
-        if ((cdd.chd.hunkofs % CD_FRAME_SIZE) == CD_MAX_SECTOR_DATA)
+        while (position < stop)
         {
-          /* skip subcode data (96 bytes) */
+          /* CD-DA fader multiplier (cf. LC7883 datasheet) */
+          /* (MIN) 0,1,2,3,4,8,12,16,20...,1020,1024 (MAX) */
+          mul = (curVol & 0x7fc) ? (curVol & 0x7fc) : (curVol & 0x03);
+
+          /* left & right channels */
+#ifndef LSB_FIRST
+          l = ((ptr[0] * mul) / 1024);
+          r = ((ptr[1] * mul) / 1024);
+          ptr+=2;
+#else
+          l = (((int16)((ptr[1] + ptr[0]*256)) * mul) / 1024);
+          r = (((int16)((ptr[3] + ptr[2]*256)) * mul) / 1024);
+          ptr+=4;
+#endif
+
+          /* CD-DA output mixing volume (0-100%) */
+          l = (l * config.cdda_volume) / 100;
+          r = (r * config.cdda_volume) / 100;
+
+          /* update blip buffer */
+          blip_add_delta_fast(snd.blips[2], position++, l-prev_l, r-prev_r);
+          prev_l = l;
+          prev_r = r;
+
+          if (curVol < endVol)
+            curVol++;
+          else if (curVol > endVol)
+            curVol--;
+          else if (!curVol)
+          {
+            /* The original loop advances by one sample before stopping at zero volume. */
+            muted = 1;
+            break;
+          }
+        }
+
+        const unsigned int consumed = position - start;
+        cdd.chd.hunkofs = offset + 4 * (int)consumed;
+        if (consumed == sector_samples)
           cdd.chd.hunkofs += CD_MAX_SUBCODE_DATA;
-
-          /* reinitialize hunk cache pointer */
-#ifndef LSB_FIRST
-          ptr = (int16 *) (cdd.chd.hunk + (cdd.chd.hunkofs % cdd.chd.hunkbytes));
-#else
-          ptr = cdd.chd.hunk + (cdd.chd.hunkofs % cdd.chd.hunkbytes);
-#endif
-        }
-
-        /* update CD-DA fader volume (one step/sample) */
-        if (curVol < endVol)
-        {
-          /* fade-in */
-          curVol++;
-        }
-        else if (curVol > endVol)
-        {
-          /* fade-out */
-          curVol--;
-        }
-        else if (!curVol)
-        {
-          /* audio will remain muted until next setup */
-          break;
-        }
       }
     }
     else
